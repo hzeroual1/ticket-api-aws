@@ -1,0 +1,185 @@
+name: CI/CD
+
+# Pull request: checks, then terraform plan.
+# Push to main: checks, deploy dev, API tests against dev, approval, deploy prod.
+# The AWS jobs are skipped until the repository variables from infra/bootstrap are set.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-central-1
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check . && ruff format --check .
+      - name: Unit tests with coverage
+        run: pytest --cov
+      - name: Build Lambda package
+        run: python scripts/build_lambda.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lambda-package
+          path: build/lambda
+          include-hidden-files: true
+
+  terraform-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17"
+      - name: Format
+        run: terraform fmt -check -recursive infra
+      - name: Validate
+        run: |
+          for dir in infra/bootstrap infra/app; do
+            terraform -chdir=$dir init -backend=false -input=false
+            terraform -chdir=$dir validate
+          done
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        run: |
+          tflint --init --config "$PWD/.tflint.hcl"
+          tflint --recursive --config "$PWD/.tflint.hcl"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Checkov security scan
+        run: |
+          pip install checkov
+          checkov --config-file .checkov.yaml
+
+  plan:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.AWS_PLAN_ROLE_ARN != ''
+    needs: [test, terraform-checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        environment: [dev, prod]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: lambda-package
+          path: build/lambda
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17"
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Plan ${{ matrix.environment }}
+        working-directory: infra/app
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=app/${{ matrix.environment }}.tfstate"
+          terraform plan -input=false -lock=false -var-file=${{ matrix.environment }}.tfvars
+
+  deploy-dev:
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      vars.AWS_DEPLOY_ROLE_ARN_DEV != ''
+    needs: [test, terraform-checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev
+    concurrency: deploy-dev
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      api_url: ${{ steps.apply.outputs.api_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: lambda-package
+          path: build/lambda
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17"
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN_DEV }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: apply
+        name: Apply
+        working-directory: infra/app
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=app/dev.tfstate"
+          terraform apply -input=false -auto-approve -var-file=dev.tfvars
+          echo "api_url=$(terraform output -raw api_url)" >> "$GITHUB_OUTPUT"
+
+  # The suite from project 1. prod is only reached when it passes.
+  api-tests:
+    needs: deploy-dev
+    uses: hzeroual1/ticket-api-tests/.github/workflows/api-tests.yml@main
+    with:
+      base_url: ${{ needs.deploy-dev.outputs.api_url }}
+    secrets:
+      api_key: ${{ secrets.DEV_API_KEY }}
+
+  deploy-prod:
+    needs: api-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: prod # add yourself as required reviewer in the repo settings
+    concurrency: deploy-prod
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: lambda-package
+          path: build/lambda
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17"
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Apply and smoke test
+        working-directory: infra/app
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=app/prod.tfstate"
+          terraform apply -input=false -auto-approve -var-file=prod.tfvars
+          curl --fail --retry 5 --retry-all-errors "$(terraform output -raw api_url)/health"

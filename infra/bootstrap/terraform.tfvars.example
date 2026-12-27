@@ -1,0 +1,3 @@
+# Copy to terraform.tfvars (ignored by git) and fill in.
+budget_email          = "you@example.com"
+github_subject_prefix = "repo:hzeroual1@OWNER_ID/ticket-api-aws@REPO_ID"

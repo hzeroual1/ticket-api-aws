@@ -1,0 +1,32 @@
+directory:
+  - infra
+framework:
+  - terraform
+quiet: true
+compact: true
+
+# Accepted for a low-cost demo without real customer data. Revisit before real use.
+skip-check:
+  # Customer-managed KMS keys cost about 1 USD per key and month. AWS-managed
+  # encryption at rest is used instead (table, parameter, logs, env vars, state bucket).
+  - CKV_AWS_119
+  - CKV_AWS_337
+  - CKV_AWS_158
+  - CKV_AWS_173
+  - CKV_AWS_145
+  # Lambda: the function only talks to AWS APIs, so a VPC would add a paid NAT gateway or
+  # endpoints. It is invoked synchronously (no dead letter queue). No code signing or X-Ray.
+  - CKV_AWS_117
+  - CKV_AWS_116
+  - CKV_AWS_272
+  - CKV_AWS_50
+  # Reserved concurrency fails on new accounts with a limit of 10; API Gateway throttles.
+  - CKV_AWS_115
+  # Authentication (X-API-Key) happens in the application. Access logs are not enabled.
+  - CKV_AWS_309
+  - CKV_AWS_76
+  # State bucket: no access logs, replication, events or lifecycle rules for a few small files.
+  - CKV_AWS_18
+  - CKV_AWS_144
+  - CKV2_AWS_61
+  - CKV2_AWS_62

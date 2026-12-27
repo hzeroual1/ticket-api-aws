@@ -1,0 +1,2 @@
+# The API itself, pinned to one commit of the ticket-api repo (project 1).
+ticket-api @ git+https://github.com/hzeroual1/ticket-api@46c53cd4d9148e3347f91d1166c00f694cd8a3fc

@@ -1,0 +1,8 @@
+-r requirements-lambda.txt
+-r requirements-api.txt
+boto3>=1.35
+moto[dynamodb,ssm,server]>=5.0
+pytest>=8.3
+pytest-cov>=5.0
+ruff>=0.6
+uvicorn>=0.30

@@ -1,0 +1,4 @@
+# Third-party packages in the Lambda zip. boto3 is part of the Lambda runtime.
+fastapi>=0.115
+pydantic[email]>=2.9
+mangum>=0.19
